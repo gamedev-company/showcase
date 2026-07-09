@@ -1,0 +1,19 @@
+# Keep the build context small and reproducible: never ship local build output,
+# secrets, site content, or VCS metadata into the image.
+target/
+.git/
+.gitignore
+.dockerignore
+Dockerfile
+
+# Secrets & local config
+.env
+sites.toml
+keys/
+
+# Site content is mounted at runtime, not baked in
+sites/
+
+# Editor / OS cruft
+.DS_Store
+*.swp

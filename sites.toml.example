@@ -1,0 +1,35 @@
+# Per-site access-control manifest. Copy to `sites.toml` and point POLICY_PATH at it.
+#
+# Any site NOT listed here is public with no restrictions. List a site only to gate
+# it. Every field is optional — `access = "private"` on its own is a valid entry.
+#
+# Semantics enforced by `policy::authorize()` (src/policy.rs):
+#   • Empty allow-list on a PRIVATE site = deny-all (fail closed). A bare
+#     `access = "private"` with no lists admits NOBODY — you must name who may enter.
+#   • Roles are a single coarse string per caller. SSO sessions collapse to "admin"
+#     or "user" (see SAML_ADMIN_GROUPS); upstream Bearer tokens carry whatever role
+#     the issuer stamped. `allow_roles` matches that one value.
+#   • Within a list it's membership (OR); across dimensions it's AND — a caller must
+#     clear every dimension you constrain (e.g. role AND audience if both are listed).
+#   • Route rules NARROW their prefix (they never widen). Declaring `allow_roles` on a
+#     route implies `require_auth` (an anonymous caller has no role to match).
+
+# A fully public marketing site — could just be omitted, shown for clarity.
+[sites.www]
+access = "public"
+
+# A private app: requires a verified token, scoped to certain audiences/roles.
+[sites.admin]
+access = "private"
+allow_audiences = ["gamedev-admin"]
+allow_roles = ["admin"]
+
+# A mostly-public site with a locked-down section (routing restriction): the site
+# is open, but /internal/* additionally requires auth + the superadmin role.
+[sites.docs]
+access = "public"
+
+  [[sites.docs.routes]]
+  prefix = "/internal"
+  require_auth = true
+  allow_roles = ["admin"]

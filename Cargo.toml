@@ -1,0 +1,68 @@
+[package]
+name = "cdn"
+version = "0.1.0"
+edition = "2024"
+
+# ── Why this is a *fraction* of gdc's dependency tree ──────────────────────────
+# `cdn` is a generalized host-routed static server with an access-control layer.
+# It VERIFIES tokens minted elsewhere (the gdc auth server) but never ISSUES them,
+# and it has no user database. So the whole "issue" side of gdc disappears:
+#   dropped: sqlx, argon2, ed25519-dalek, rand_core, uuid, chrono(serde-heavy use)
+# What's left is the serving spine + JWT *verification* + a policy manifest.
+[dependencies]
+
+# ── HTTP server ───────────────────────────────────────────────────────────────
+actix-web = "4.14.0"
+# NamedFile gives us Content-Type, ETag, and range requests for free.
+actix-files = "0.6.10"
+
+# ── Serialization ─────────────────────────────────────────────────────────────
+serde = { version = "1.0.228", features = ["derive"] }
+serde_json = "1.0.150"
+# The per-site access-control manifest (`sites.toml`) is TOML: comment-friendly and
+# hand-editable by an operator, which JSON is not.
+toml = "0.8"
+
+# ── Auth: token VERIFICATION only ─────────────────────────────────────────────
+# We only ever `decode`/verify — never `encode`. `rust_crypto` (pure Rust, no C
+# toolchain) supplies the EdDSA verifier. Because we don't generate keys, we don't
+# need ed25519-dalek here at all: jsonwebtoken parses the PEM public key directly.
+jsonwebtoken = { version = "10.4.0", features = ["rust_crypto"] }
+# `exp`/`iat` are Unix seconds; chrono is only pulled for the `Utc::now` sanity in
+# tests / future minting adapters. Kept minimal.
+chrono = "0.4.45"
+
+# ── SAML SSO (optional) ───────────────────────────────────────────────────────
+# `samael` is the de-facto Rust SAML2 Service-Provider crate. It validates the
+# XML digital signatures on Okta's assertions via `xmlsec` — which binds the native
+# `xmlsec1` + `libxml2` + `openssl` libraries (and needs `libclang` at build time
+# for bindgen). We NEVER hand-roll XML-DSig: signature-wrapping and canonicalization
+# bugs (e.g. the 2018 comment-truncation break) are exactly why a vetted lib is
+# non-negotiable here.
+#
+# It's `optional` + behind the `saml` feature so the base CDN stays pure-Rust and
+# builds anywhere; a deployment that needs SSO opts in with `--features saml` and
+# installs the native deps (see README). `openssl` is pulled directly because the
+# ServiceProviderBuilder takes `openssl::rsa::Rsa` / `openssl::x509::X509` for the
+# SP keypair.
+samael = { version = "0.0.22", optional = true }
+openssl = { version = "0.10", optional = true }
+
+# ── Errors ────────────────────────────────────────────────────────────────────
+thiserror = "2.0.18"
+
+# ── Config & observability ────────────────────────────────────────────────────
+dotenvy = "0.15.7"
+tracing = "0.1.44"
+tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
+tracing-actix-web = "0.7.22"
+
+[features]
+# Default build: lean, pure-Rust, verify-only static serving + HMAC sessions.
+default = []
+# Opt-in SAML SP. Enable with `cargo build --features saml` (needs xmlsec1/libxml2).
+saml = ["dep:samael", "dep:openssl"]
+
+[profile.release]
+strip = true
+lto = "thin"

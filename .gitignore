@@ -1,0 +1,5 @@
+/target
+/sites
+.env
+sites.toml
+keys/
