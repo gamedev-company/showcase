@@ -95,6 +95,23 @@ restrictions actually resolve — is `authorize()` in `src/policy.rs`. It ships 
 fail-closed stub; implement it to encode your allow-listing rules. See its doc for
 the trade-offs (empty-list semantics, route-vs-site precedence, AND-vs-OR matching).
 
+## Serving behavior
+
+Every allowed response gets CDN hygiene applied automatically:
+
+- **Cache-Control** is content-aware: filenames carrying a content hash
+  (`app.a1b2c3d4.js`) are served `immutable` for a year; `*.html` is `no-cache` (so a
+  new SPA shell ships immediately); everything else gets a 1-hour window. ETags and
+  `Last-Modified` (via actix `NamedFile`) drive `304` revalidation on top.
+- **Compression** (gzip/brotli/zstd) is negotiated from `Accept-Encoding`.
+- **Security headers** on every response: `X-Content-Type-Options: nosniff`,
+  `X-Frame-Options: SAMEORIGIN`, `Referrer-Policy: strict-origin-when-cross-origin`.
+  HSTS is opt-in (`SECURITY_HSTS=true`) since it commits browsers to HTTPS.
+- **Missing paths 404 by default** — a missing `/assets/x.js` returns a real 404, not
+  the homepage. A site sets `spa = true` in `sites.toml` to fall back to `index.html`
+  for extension-less client routes (`/dashboard`); missing *assets* still 404. A
+  `dist/404.html`, if present, is served for genuine 404s.
+
 ## Docker
 
 The provided `Dockerfile` is multi-stage and builds **with the `saml` feature**, so

@@ -19,7 +19,11 @@ mod state;
 
 use std::io;
 
-use actix_web::{App, HttpResponse, HttpServer, Responder, get, web};
+use actix_web::{
+    App, HttpResponse, HttpServer, Responder, get,
+    middleware::{Compress, DefaultHeaders},
+    web,
+};
 use tracing_actix_web::TracingLogger;
 use tracing_subscriber::{EnvFilter, fmt};
 
@@ -29,6 +33,26 @@ use crate::{auth::keys::VerifyKey, config::Config, policy::SitePolicies, state::
 #[get("/health")]
 async fn health() -> impl Responder {
     HttpResponse::Ok().json(serde_json::json!({ "status": "ok" }))
+}
+
+/// Always-on security headers. `nosniff` stops MIME-sniffing; `SAMEORIGIN` blocks
+/// cross-origin framing (clickjacking) while letting a site frame itself; the referrer
+/// policy trims the `Referer` leaked cross-origin. HSTS is added only when enabled —
+/// it's a browser-side commitment to HTTPS (see `Config::security_hsts`).
+fn security_headers(hsts: bool) -> DefaultHeaders {
+    use actix_web::http::header;
+    let headers = DefaultHeaders::new()
+        .add((header::X_CONTENT_TYPE_OPTIONS, "nosniff"))
+        .add((header::X_FRAME_OPTIONS, "SAMEORIGIN"))
+        .add((header::REFERRER_POLICY, "strict-origin-when-cross-origin"));
+    if hsts {
+        headers.add((
+            header::STRICT_TRANSPORT_SECURITY,
+            "max-age=31536000; includeSubDomains",
+        ))
+    } else {
+        headers
+    }
 }
 
 #[actix_web::main]
@@ -79,12 +103,17 @@ async fn main() -> io::Result<()> {
 
     let bind_addr = config.bind_addr.clone();
     let shutdown_timeout = config.shutdown_timeout_secs;
+    let hsts = config.security_hsts;
     let app_state = web::Data::new(AppState::new(config, verify_key, policies));
 
     let server = HttpServer::new(move || {
         let app = App::new()
             .app_data(app_state.clone())
             .wrap(TracingLogger::default())
+            // Negotiated response compression (gzip/brotli/zstd via Accept-Encoding).
+            .wrap(Compress::default())
+            // Uniform security headers on every response.
+            .wrap(security_headers(hsts))
             .service(health);
 
         // SSO endpoints, registered BEFORE the catch-all so it can't shadow them.

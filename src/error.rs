@@ -15,8 +15,6 @@ use serde::Serialize;
 #[derive(Debug, thiserror::Error)]
 pub enum AppError {
     /// The resolved site (or file) does not exist → 404.
-    // TODO(Track C): constructed once real-404 vs SPA-fallback handling lands.
-    #[allow(dead_code)]
     #[error("not found")]
     NotFound,
 

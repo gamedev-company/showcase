@@ -67,9 +67,12 @@ GET  x.example.com/path
 
 - **Subdomain-only routing.** `Host: x.<BASE_DOMAIN>` → `sites/x`. `.localhost` is
   also accepted in dev. No custom-domain map, no path-prefix routing (chosen).
-- **Disk-only serving.** No S3 origin, no compression, no cache headers yet. Access
-  control is the first-class concern instead; allow-listing + routing restrictions
-  are on the roadmap and the schema already has room for them.
+- **Disk-only serving.** No S3 origin (disk only, chosen). But responses DO get CDN
+  hygiene: negotiated compression (`Compress`), per-file `Cache-Control`
+  (content-hash → immutable, HTML → no-cache, else 1h) + actix ETags, and always-on
+  security headers (nosniff / `X-Frame-Options: SAMEORIGIN` / referrer-policy; HSTS via
+  `SECURITY_HSTS`). Misses 404 by default (or `dist/404.html`); `spa = true` opts a
+  site into `index.html` fallback for extension-less routes. See `assets.rs`.
 - **Verify-only upstream JWT.** The CDN checks tokens minted elsewhere (gdc) using
   only a public key. Audience/role checks are NOT done in the JWT layer — they're
   pushed into `policy.rs` so each site scopes its own audiences.

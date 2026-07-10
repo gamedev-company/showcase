@@ -74,6 +74,14 @@ pub struct SitePolicy {
     /// Evaluated most-specific-first is a choice you'll make in `authorize`.
     #[serde(default)]
     pub routes: Vec<RouteRule>,
+
+    /// Single-page-app fallback. When `true`, a request for a non-existent
+    /// extension-less path (a client route like `/dashboard`) is answered with the
+    /// site's `index.html` so the JS router can handle it. Defaults to `false`
+    /// (strict): every miss 404s, which is correct for content/docs sites and means a
+    /// missing asset never masquerades as a 200 HTML page. SPA sites opt in.
+    #[serde(default)]
+    pub spa: bool,
 }
 
 /// A path-scoped restriction layered on top of the site-wide policy.

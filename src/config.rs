@@ -19,6 +19,13 @@ pub struct Config {
     /// the platform's kill grace so a `docker stop` drains cleanly). Default 30.
     pub shutdown_timeout_secs: u64,
 
+    /// Emit an HSTS (`Strict-Transport-Security`) response header. Off by default
+    /// because it's a browser-side COMMITMENT (once seen, the browser refuses plain
+    /// HTTP to this host for the max-age) — only enable when the CDN is reliably served
+    /// over HTTPS. Parsed from `SECURITY_HSTS`. The other security headers (nosniff,
+    /// frame-options, referrer-policy) are always on; they carry no such risk.
+    pub security_hsts: bool,
+
     /// Apex domain used to extract a subdomain from `Host`, e.g. `example.com`
     /// so `docs.example.com` → site `docs`. `.localhost` is always also accepted
     /// for dev (Chrome/Firefox resolve `*.localhost` to 127.0.0.1 with no setup).
@@ -131,6 +138,10 @@ impl Config {
                 .ok()
                 .and_then(|v| v.parse().ok())
                 .unwrap_or(30),
+            security_hsts: env::var("SECURITY_HSTS")
+                .ok()
+                .and_then(|v| parse_bool(&v))
+                .unwrap_or(false),
             base_domain: optional("BASE_DOMAIN", "example.com"),
             sites_dir: optional("SITES_DIR", "sites"),
             default_site: optional("DEFAULT_SITE", "www"),
@@ -229,6 +240,7 @@ mod tests {
         Config {
             bind_addr: String::new(),
             shutdown_timeout_secs: 30,
+            security_hsts: false,
             base_domain: String::new(),
             sites_dir: String::new(),
             default_site: String::new(),

@@ -13,10 +13,22 @@
 #     clear every dimension you constrain (e.g. role AND audience if both are listed).
 #   • Route rules NARROW their prefix (they never widen). Declaring `allow_roles` on a
 #     route implies `require_auth` (an anonymous caller has no role to match).
+#
+# Serving behavior (src/assets.rs), independent of access:
+#   • Cache-Control is automatic: content-hashed filenames (app.a1b2c3d4.js) → immutable
+#     1yr; *.html → no-cache; other files → 1h. ETags/compression are always on.
+#   • Missing paths 404 by DEFAULT (a missing /assets/x.js never returns HTML). Set
+#     `spa = true` on a single-page app so extension-less client routes (/dashboard)
+#     fall back to index.html; missing *assets* still 404. A `dist/404.html`, if
+#     present, is served for real 404s.
 
-# A fully public marketing site — could just be omitted, shown for clarity.
+# A single-page marketing app: opt into client-side routing fallback.
 [sites.www]
 access = "public"
+spa = true
+
+# A content/docs site: leave spa off (default) so unknown paths 404 instead of
+# silently returning the homepage.
 
 # A private app: requires a verified token, scoped to certain audiences/roles.
 [sites.admin]
@@ -24,8 +36,9 @@ access = "private"
 allow_audiences = ["gamedev-admin"]
 allow_roles = ["admin"]
 
-# A mostly-public site with a locked-down section (routing restriction): the site
-# is open, but /internal/* additionally requires auth + the superadmin role.
+# A mostly-public docs site with a locked-down section (routing restriction): the
+# site is open, but /internal/* additionally requires auth + the admin role. No `spa`
+# key → unknown paths 404 (correct for docs).
 [sites.docs]
 access = "public"
 

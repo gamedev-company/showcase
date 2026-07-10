@@ -3,10 +3,13 @@
 //! One server, many client apps, selected by `Host`:
 //!   `docs.example.com/...` → serve files from `<sites_dir>/docs/dist/`
 //!
-//! This is gdc's `assets.rs`, generalized: the site-resolution + path-traversal-safe
-//! file serving is unchanged, but before serving we run the request through the
-//! policy layer (verify token if present → `policy::decide`). Registration order
-//! still matters — this installs a `default_service` catch-all, so it mounts LAST.
+//! This is gdc's `assets.rs`, generalized. Every request runs through the policy
+//! layer first (verify token if present → `policy::decide`); an allowed request is
+//! then served from disk with a per-file `Cache-Control` (immutable for content-hashed
+//! assets, `no-cache` for HTML). A miss 404s (optionally the site's `dist/404.html`)
+//! unless the site opted into SPA fallback, in which case an extension-less client
+//! route yields `index.html`. Registration order still matters — this installs a
+//! `default_service` catch-all, so it mounts LAST.
 
 use std::path::{Component, Path, PathBuf};
 
@@ -28,7 +31,7 @@ pub fn configure(cfg: &mut web::ServiceConfig) {
     cfg.default_service(web::route().to(serve_site));
 }
 
-/// Resolve site (Host) → enforce policy → serve file or SPA fallback.
+/// Resolve site (Host) → enforce policy → serve file, SPA fallback, or 404.
 async fn serve_site(req: HttpRequest, state: web::Data<AppState>) -> HttpResponse {
     let site = resolve_site(&req, &state.config);
 
@@ -55,26 +58,116 @@ async fn serve_site(req: HttpRequest, state: web::Data<AppState>) -> HttpRespons
         Decision::Forbidden => return AppError::Forbidden.error_response(),
     }
 
-    // ── Serve (unchanged from gdc) ─────────────────────────────────────────────
+    // ── Serve ──────────────────────────────────────────────────────────────────
     let dist = Path::new(&state.config.sites_dir).join(&site).join("dist");
     let raw = req.path().trim_start_matches('/');
     let req_path = if raw.is_empty() { "index.html" } else { raw };
 
+    // 1. Serve the exact file if it exists, with a Cache-Control tuned to whether the
+    //    filename is content-hashed (immutable) or mutable (HTML / other assets).
     if let Some(file) = safe_join(&dist, req_path)
         && file.is_file()
-        && let Ok(named) = NamedFile::open_async(&file).await
     {
-        return named.into_response(&req);
+        return serve_file(&req, &file, cache_control_for(req_path)).await;
     }
 
-    // SPA fallback: hand back the site's index.html for client-routed paths.
-    match NamedFile::open_async(dist.join("index.html")).await {
-        Ok(named) => named.into_response(&req),
-        Err(_) => HttpResponse::NotFound().body(format!(
-            "site '{site}' is not built (no {}/index.html)",
-            dist.display()
-        )),
+    // 2. No such file. On an SPA site an extension-LESS path is a client route → hand
+    //    back index.html so the client router can take over. A path WITH an extension
+    //    is a missing asset and must 404 (returning index.html there would answer a
+    //    `.js`/`.css` URL with an HTML body and mask broken deploys). Non-SPA sites
+    //    (the default) 404 every miss.
+    if site_policy.spa && !has_extension(req_path) {
+        let index = dist.join("index.html");
+        if index.is_file() {
+            return serve_file(&req, &index, "no-cache").await;
+        }
     }
+
+    // 3. A genuine 404 — the site's own dist/404.html if it ships one, else JSON.
+    not_found_response(&req, &dist).await
+}
+
+/// Open `file` and attach `cache_control`. A plain 404 if the file vanished between
+/// the `is_file` check and the open (a race or a broken symlink).
+async fn serve_file(req: &HttpRequest, file: &Path, cache_control: &'static str) -> HttpResponse {
+    use actix_web::http::header::{CACHE_CONTROL, HeaderValue};
+    match NamedFile::open_async(file).await {
+        Ok(named) => {
+            // NamedFile already sets Content-Type + ETag + Last-Modified; we only add
+            // the freshness policy on top.
+            let mut resp = named.into_response(req);
+            resp.headers_mut()
+                .insert(CACHE_CONTROL, HeaderValue::from_static(cache_control));
+            resp
+        }
+        Err(_) => AppError::NotFound.error_response(),
+    }
+}
+
+/// A real 404: prefer the site's own `dist/404.html` (served WITH a 404 status) so an
+/// operator can ship a branded error page; otherwise the generic JSON 404.
+async fn not_found_response(req: &HttpRequest, dist: &Path) -> HttpResponse {
+    use actix_web::http::{
+        StatusCode,
+        header::{CACHE_CONTROL, HeaderValue},
+    };
+    let custom = dist.join("404.html");
+    if custom.is_file()
+        && let Ok(named) = NamedFile::open_async(&custom).await
+    {
+        let mut resp = named.into_response(req);
+        *resp.status_mut() = StatusCode::NOT_FOUND;
+        resp.headers_mut()
+            .insert(CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+        return resp;
+    }
+    AppError::NotFound.error_response()
+}
+
+/// Does the final path segment carry a file extension? Extension-less paths are
+/// treated as SPA client routes; paths with an extension are asset requests.
+fn has_extension(req_path: &str) -> bool {
+    Path::new(req_path).extension().is_some()
+}
+
+/// Cache-Control for a served path, keyed off its filename:
+///   * HTML            → `no-cache` (always revalidate; the SPA shell must update)
+///   * content-hashed  → immutable, 1 year (the URL changes when the bytes change)
+///   * everything else → a modest 1-hour freshness window
+fn cache_control_for(req_path: &str) -> &'static str {
+    let name = req_path.rsplit('/').next().unwrap_or(req_path);
+    if is_html(name) {
+        "no-cache"
+    } else if is_fingerprinted(name) {
+        "public, max-age=31536000, immutable"
+    } else {
+        "public, max-age=3600"
+    }
+}
+
+fn is_html(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    lower.ends_with(".html") || lower.ends_with(".htm")
+}
+
+/// Heuristic: does `name` carry a content hash (so its URL is stable per-content and
+/// safe to cache forever)? We look for a hash-like token — ≥8 chars, lowercase hex,
+/// with at least one digit — among the `.`/`-`/`_`-separated pieces of the stem.
+///
+/// Deliberately CONSERVATIVE: a false positive (caching a NON-hashed file as immutable
+/// → it can't be updated for a year) is far worse than a false negative (a real hashed
+/// file merely gets the 1-hour default), so we only claim "immutable" when confident.
+fn is_fingerprinted(name: &str) -> bool {
+    let stem = name.rsplit_once('.').map(|(s, _)| s).unwrap_or(name);
+    stem.split(['.', '-', '_']).any(looks_like_content_hash)
+}
+
+fn looks_like_content_hash(token: &str) -> bool {
+    token.len() >= 8
+        && token
+            .chars()
+            .all(|c| c.is_ascii_digit() || ('a'..='f').contains(&c))
+        && token.chars().any(|c| c.is_ascii_digit())
 }
 
 /// Resolve the caller's identity, trying both credential shapes:
@@ -213,6 +306,52 @@ mod tests {
     // Everything this function lets through is a path we will open and stream to a
     // client. A single escape here is a file-disclosure vulnerability, so these
     // tests enumerate the escape vectors explicitly rather than trusting the impl.
+
+    // ── Cache-Control heuristics ────────────────────────────────────────────────
+
+    #[test]
+    fn html_is_never_immutable() {
+        assert_eq!(cache_control_for("index.html"), "no-cache");
+        assert_eq!(cache_control_for("nested/page.HTM"), "no-cache");
+    }
+
+    #[test]
+    fn content_hashed_assets_are_immutable() {
+        // Vite/Webpack-style hashes: dot- or dash-separated hex tokens.
+        assert_eq!(
+            cache_control_for("assets/app.a1b2c3d4.js"),
+            "public, max-age=31536000, immutable"
+        );
+        assert_eq!(
+            cache_control_for("index-5f3a9c2e.css"),
+            "public, max-age=31536000, immutable"
+        );
+        assert_eq!(
+            cache_control_for("main.5f3a9c2e.chunk.js"),
+            "public, max-age=31536000, immutable"
+        );
+    }
+
+    #[test]
+    fn non_hashed_assets_get_moderate_cache() {
+        // A stable name must NOT be marked immutable (it has to stay updatable).
+        assert_eq!(cache_control_for("logo.png"), "public, max-age=3600");
+        assert_eq!(cache_control_for("styles.css"), "public, max-age=3600");
+        // A hex-LOOKING word with no digit is treated as non-hashed (conservative).
+        assert_eq!(cache_control_for("deadbeef.js"), "public, max-age=3600");
+        // Too short to be a content hash.
+        assert_eq!(cache_control_for("a1b2c3.js"), "public, max-age=3600");
+    }
+
+    // ── SPA route vs asset classification ───────────────────────────────────────
+
+    #[test]
+    fn has_extension_distinguishes_routes_from_assets() {
+        assert!(!has_extension("dashboard")); // client route
+        assert!(!has_extension("users/settings")); // nested client route
+        assert!(has_extension("assets/app.js")); // asset
+        assert!(has_extension("favicon.ico")); // asset
+    }
 
     #[test]
     fn safe_join_allows_normal_and_nested_paths() {
